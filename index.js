@@ -5,160 +5,27 @@ import inquirer from 'inquirer';
 import chalk from 'chalk';
 import Table from 'cli-table3';
 
+import { classifyProcess, isQuickKillable, getSafetyLabel, getSafetyDetail } from './lib/process-safety.js';
+import { CpuHistory } from './lib/sparkline.js';
+import {
+  getTopProcesses,
+  getParentName,
+  getNetworkPids,
+  groupProcesses,
+  getChromeTabTitles,
+} from './lib/process-utils.js';
+
 const CPU_RED_THRESHOLD = 50;
 const CPU_YELLOW_THRESHOLD = 20;
 const MEM_RED_THRESHOLD = 50;
 const MEM_YELLOW_THRESHOLD = 20;
 
-/**
- * Get top processes sorted by CPU or Memory usage
- */
-function getTopProcesses(sortBy = 'cpu', limit = 20) {
-  try {
-    const command = `ps -e -o pid,pcpu,pmem,args | sort -k2 -nr | head -n ${limit + 1}`;
-    const output = execSync(command, { encoding: 'utf-8' });
-
-    const lines = output.trim().split('\n');
-    const processes = [];
-
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i].trim();
-      const parts = line.split(/\s+/);
-
-      if (parts.length >= 4) {
-        const pid = parts[0];
-        const cpu = parseFloat(parts[1]);
-        const mem = parseFloat(parts[2]);
-        const fullCommand = parts.slice(3).join(' ');
-
-        // Extract short name and process details
-        const { shortName, processType, details } = parseProcessInfo(fullCommand);
-
-        processes.push({
-          pid,
-          cpu: cpu.toFixed(1),
-          mem: mem.toFixed(1),
-          command: shortName,
-          fullCommand,
-          processType,
-          details,
-        });
-      }
-    }
-
-    return processes;
-  } catch (error) {
-    console.error(chalk.red('Error fetching processes:'), error.message);
-    return [];
-  }
-}
+const cpuHistory = new CpuHistory();
 
 /**
- * Parse process info from the full command args to extract meaningful details
+ * Build an ASCII bar for a value (0-100 scale).
  */
-function parseProcessInfo(fullCommand) {
-  let shortName = fullCommand;
-  let processType = '';
-  let details = '';
-
-  // Extract binary name from path
-  const pathMatch = fullCommand.match(/^(\/[^\s]+)/);
-  if (pathMatch) {
-    const pathParts = pathMatch[1].split('/');
-    shortName = pathParts[pathParts.length - 1];
-
-    // For .app bundles, get the app name
-    const appMatch = fullCommand.match(/\/([^/]+)\.app\//);
-    if (appMatch) {
-      shortName = appMatch[1];
-    }
-  }
-
-  // Chrome/Chromium-based browser details
-  if (fullCommand.includes('Google Chrome') || fullCommand.includes('Chromium') || fullCommand.includes('Microsoft Edge') || fullCommand.includes('Brave')) {
-    const typeMatch = fullCommand.match(/--type=(\w+)/);
-    if (typeMatch) {
-      processType = typeMatch[1]; // renderer, gpu-process, utility, extension, etc.
-    } else {
-      processType = 'main/browser';
-    }
-
-    // Extension info
-    const extMatch = fullCommand.match(/--extension-process/);
-    if (extMatch) processType = 'extension';
-
-    // Renderer site details
-    const siteMatch = fullCommand.match(/--site-per-process/);
-    if (siteMatch && processType === 'renderer') {
-      details = 'tab renderer';
-    }
-
-    if (processType === 'gpu-process') details = 'GPU acceleration';
-    if (processType === 'utility') {
-      const serviceMatch = fullCommand.match(/--utility-sub-type=([^\s]+)/);
-      if (serviceMatch) details = serviceMatch[1].split('.').pop();
-    }
-  }
-
-  // Firefox
-  if (fullCommand.includes('firefox') || fullCommand.includes('Firefox')) {
-    const typeMatch = fullCommand.match(/--type=(\w+)/);
-    if (typeMatch) processType = typeMatch[1];
-    if (fullCommand.includes('contentproc')) processType = 'content';
-    if (fullCommand.includes('gpu')) processType = 'gpu';
-  }
-
-  // Electron apps
-  if (fullCommand.includes('Electron') || fullCommand.includes('electron')) {
-    const typeMatch = fullCommand.match(/--type=(\w+)/);
-    if (typeMatch) processType = typeMatch[1];
-  }
-
-  return { shortName, processType, details };
-}
-
-/**
- * Try to get Chrome tab titles via AppleScript (macOS only)
- */
-function getChromeTabTitles() {
-  try {
-    const script = `
-      tell application "System Events"
-        if exists (processes where name is "Google Chrome") then
-          tell application "Google Chrome"
-            set tabInfo to ""
-            repeat with w in windows
-              repeat with t in tabs of w
-                set tabInfo to tabInfo & (id of t) & "|||" & (title of t) & "|||" & (URL of t) & "\\n"
-              end repeat
-            end repeat
-            return tabInfo
-          end tell
-        end if
-      end tell
-    `;
-    const output = execSync(`osascript -e '${script.replace(/'/g, "'\\''")}'`, {
-      encoding: 'utf-8',
-      timeout: 5000,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    const tabs = [];
-    for (const line of output.trim().split('\n')) {
-      const parts = line.split('|||');
-      if (parts.length >= 3) {
-        tabs.push({ id: parts[0].trim(), title: parts[1].trim(), url: parts[2].trim() });
-      }
-    }
-    return tabs;
-  } catch {
-    return [];
-  }
-}
-
-/**
- * Build an ASCII bar for a value (0-100 scale)
- */
-function buildBar(value, maxWidth = 30) {
+function buildBar(value, maxWidth = 25) {
   const filled = Math.round((value / 100) * maxWidth);
   const empty = maxWidth - filled;
 
@@ -167,32 +34,69 @@ function buildBar(value, maxWidth = 30) {
   else if (value > CPU_YELLOW_THRESHOLD) color = chalk.yellow;
   else color = chalk.green;
 
-  return color('█'.repeat(filled)) + chalk.gray('░'.repeat(empty)) + ' ' + color(value.toFixed(1) + '%');
+  return color('\u2588'.repeat(filled)) + chalk.gray('\u2591'.repeat(empty)) + ' ' + color(value.toFixed(1) + '%');
 }
 
 /**
- * Display processes in a table with inline bar graph
+ * Get responsive column config based on terminal width.
  */
-function displayProcessTable(processes, sortBy) {
+function getColumnConfig() {
+  const width = process.stdout.columns || 120;
+
+  if (width >= 160) {
+    return {
+      mode: 'wide',
+      heads: ['#', 'PID', 'CPU', 'MEM %', 'PROCESS', 'TYPE', 'SAFETY', 'TREND'],
+      widths: [4, 9, 33, 9, 20, 14, 8, 22],
+      showType: true,
+      showSafety: true,
+      showTrend: true,
+      barWidth: 25,
+      nameLen: 18,
+    };
+  } else if (width >= 120) {
+    return {
+      mode: 'medium',
+      heads: ['#', 'PID', 'CPU', 'MEM %', 'PROCESS', 'SAFETY', 'TREND'],
+      widths: [4, 9, 33, 9, 22, 8, 22],
+      showType: false,
+      showSafety: true,
+      showTrend: true,
+      barWidth: 25,
+      nameLen: 20,
+    };
+  } else {
+    return {
+      mode: 'narrow',
+      heads: ['#', 'PID', 'CPU', 'MEM', 'PROCESS', 'SAFETY'],
+      widths: [4, 9, 23, 7, 18, 8],
+      showType: false,
+      showSafety: true,
+      showTrend: false,
+      barWidth: 15,
+      nameLen: 16,
+    };
+  }
+}
+
+/**
+ * Display processes in a table with bar graph, safety labels, and sparklines.
+ */
+function displayProcessTable(processes, sortBy, grouped, networkPids) {
   console.clear();
   console.log(chalk.bold.cyan('\n  Top 20 Resource Abusers\n'));
-  console.log(chalk.gray(`  Sorted by: ${sortBy.toUpperCase()}\n`));
+
+  const flags = [];
+  flags.push(`Sorted: ${sortBy.toUpperCase()}`);
+  if (grouped) flags.push('Grouped: ON');
+  console.log(chalk.gray(`  ${flags.join('  |  ')}\n`));
+
+  const col = getColumnConfig();
 
   const table = new Table({
-    head: [
-      chalk.bold.white('#'),
-      chalk.bold.white('PID'),
-      chalk.bold.white('CPU'),
-      chalk.bold.white('MEM %'),
-      chalk.bold.white('PROCESS'),
-      chalk.bold.white('TYPE'),
-      chalk.bold.white('DETAILS'),
-    ],
-    colWidths: [4, 9, 38, 9, 22, 14, 24],
-    style: {
-      head: ['cyan'],
-      border: ['gray'],
-    },
+    head: col.heads.map(h => chalk.bold.white(h)),
+    colWidths: col.widths,
+    style: { head: ['cyan'], border: ['gray'] },
     wordWrap: true,
   });
 
@@ -200,40 +104,70 @@ function displayProcessTable(processes, sortBy) {
     const cpuVal = parseFloat(proc.cpu);
     const memVal = parseFloat(proc.mem);
     const isRed = cpuVal > CPU_RED_THRESHOLD;
-    const cpuColor = isRed ? chalk.red : cpuVal > CPU_YELLOW_THRESHOLD ? chalk.yellow : chalk.white;
     const memColor = memVal > MEM_RED_THRESHOLD ? chalk.red : memVal > MEM_YELLOW_THRESHOLD ? chalk.yellow : chalk.white;
 
-    const rankLabel = isRed ? chalk.red.bold(`${idx + 1}`) : chalk.gray(`${idx + 1}`);
-    const commandDisplay = isRed ? chalk.red(proc.command.substring(0, 20)) : chalk.green(proc.command.substring(0, 20));
+    const rankLabel = proc.isGroupHeader
+      ? chalk.cyan.bold('*')
+      : isRed ? chalk.red.bold(`${idx + 1}`) : chalk.gray(`${idx + 1}`);
 
-    table.push([
+    // Process name with optional NET badge
+    let nameDisplay = proc.command.substring(0, col.nameLen);
+    if (proc.isGroupHeader) {
+      nameDisplay = chalk.cyan.bold(nameDisplay);
+    } else if (isRed) {
+      nameDisplay = chalk.red(nameDisplay);
+    } else {
+      nameDisplay = chalk.green(nameDisplay);
+    }
+
+    // Append NET indicator
+    if (networkPids.has(proc.pid)) {
+      nameDisplay += ' ' + chalk.cyan('NET');
+    }
+
+    const row = [
       rankLabel,
-      chalk.yellow(proc.pid),
-      buildBar(cpuVal),
+      proc.isGroupHeader ? chalk.cyan('-') : chalk.yellow(proc.pid),
+      buildBar(cpuVal, col.barWidth),
       memColor(proc.mem + '%'),
-      commandDisplay,
-      chalk.magenta(proc.processType || '-'),
-      chalk.gray((proc.details || '-').substring(0, 22)),
-    ]);
+      nameDisplay,
+    ];
+
+    if (col.showType) {
+      row.push(chalk.magenta((proc.processType || '-').substring(0, 12)));
+    }
+
+    if (col.showSafety) {
+      row.push(proc.isGroupHeader ? chalk.cyan('-') : getSafetyLabel(proc));
+    }
+
+    if (col.showTrend) {
+      row.push(proc.isGroupHeader ? '' : cpuHistory.getSparkline(proc.pid));
+    }
+
+    table.push(row);
   });
 
   console.log(table.toString());
 
-  // Show red process summary
-  const redProcesses = processes.filter(p => parseFloat(p.cpu) > CPU_RED_THRESHOLD);
+  // Red process summary
+  const redProcesses = processes.filter(p => !p.isGroupHeader && parseFloat(p.cpu) > CPU_RED_THRESHOLD);
+  const safeRed = redProcesses.filter(p => isQuickKillable(p));
   if (redProcesses.length > 0) {
-    console.log(chalk.red.bold(`\n  !! ${redProcesses.length} process(es) above ${CPU_RED_THRESHOLD}% CPU`));
-    console.log(chalk.gray(`  Use "Quick kill top abuser" to instantly SIGKILL the worst offender\n`));
+    console.log(chalk.red.bold(`\n  !! ${redProcesses.length} process(es) above ${CPU_RED_THRESHOLD}% CPU`) +
+      (safeRed.length > 0
+        ? chalk.green(` (${safeRed.length} safe to kill)`)
+        : chalk.yellow(' (none safe to quick-kill)')));
   }
 
   console.log('');
 }
 
 /**
- * Display detailed info panel for red (high CPU) processes
+ * Display detailed info panel for red (high CPU) processes.
  */
-function displayRedProcessDetails(processes) {
-  const redProcesses = processes.filter(p => parseFloat(p.cpu) > CPU_RED_THRESHOLD);
+function displayRedProcessDetails(processes, networkPids) {
+  const redProcesses = processes.filter(p => !p.isGroupHeader && parseFloat(p.cpu) > CPU_RED_THRESHOLD);
   if (redProcesses.length === 0) {
     console.log(chalk.green('\n  No processes above the red threshold.\n'));
     return;
@@ -242,13 +176,32 @@ function displayRedProcessDetails(processes) {
   console.log(chalk.red.bold(`\n  === Detailed Info: ${redProcesses.length} High-CPU Process(es) ===\n`));
 
   for (const proc of redProcesses) {
-    console.log(chalk.red.bold(`  PID ${proc.pid} — ${proc.command}`));
+    console.log(chalk.red.bold(`  PID ${proc.pid} -- ${proc.command}`));
     console.log(chalk.white(`    CPU: ${proc.cpu}%  |  MEM: ${proc.mem}%`));
+    console.log(`    Safety: ${getSafetyDetail(proc)}`);
     if (proc.processType) console.log(chalk.magenta(`    Type: ${proc.processType}`));
     if (proc.details) console.log(chalk.gray(`    Details: ${proc.details}`));
-    console.log(chalk.gray(`    Full command: ${proc.fullCommand.substring(0, 120)}`));
 
-    // Try to get extra info via lsof (open files/ports)
+    // Parent process
+    const parentName = getParentName(proc.ppid);
+    console.log(chalk.gray(`    Parent: PID ${proc.ppid} (${parentName})`));
+
+    // Network activity
+    if (networkPids.has(proc.pid)) {
+      console.log(chalk.cyan(`    Network: active connections`));
+    }
+
+    // Full command
+    console.log(chalk.gray(`    Full cmd: ${proc.fullCommand.substring(0, 120)}`));
+
+    // Sparkline history
+    const sparkline = cpuHistory.getSparkline(proc.pid);
+    const samples = cpuHistory.getSampleCount(proc.pid);
+    if (samples >= 2) {
+      console.log(chalk.gray(`    CPU trend (${samples} samples): `) + sparkline);
+    }
+
+    // Open files via lsof
     try {
       const lsofOut = execSync(`lsof -p ${proc.pid} 2>/dev/null | head -5`, { encoding: 'utf-8', timeout: 3000 });
       if (lsofOut.trim()) {
@@ -259,7 +212,7 @@ function displayRedProcessDetails(processes) {
       }
     } catch { /* skip */ }
 
-    // For Chrome, try to correlate with tab info
+    // Chrome tab info
     if (proc.command.includes('Chrome') || proc.command.includes('Google Chrome')) {
       const tabs = getChromeTabTitles();
       if (tabs.length > 0) {
@@ -277,8 +230,7 @@ function displayRedProcessDetails(processes) {
 }
 
 /**
- * Kill a process by PID
- * Automatically retries with sudo if permission is denied
+ * Kill a process by PID. Automatically retries with sudo if permission is denied.
  */
 function killProcess(pid, signal = 'SIGTERM') {
   try {
@@ -305,10 +257,31 @@ function killProcess(pid, signal = 'SIGTERM') {
 }
 
 /**
- * Quick kill: auto-select top red process and SIGKILL it
+ * Sleep helper with countdown display.
+ */
+function sleepWithCountdown(seconds) {
+  return new Promise(resolve => {
+    let remaining = seconds;
+    const interval = setInterval(() => {
+      remaining--;
+      if (remaining > 0) {
+        process.stdout.write(chalk.yellow(`  ${remaining}... `));
+      } else {
+        clearInterval(interval);
+        console.log('');
+        resolve();
+      }
+    }, 1000);
+    process.stdout.write(chalk.yellow(`  ${remaining}... `));
+  });
+}
+
+/**
+ * Quick kill: auto-select top SAFE red process and SIGKILL it.
+ * Skips protected and warn processes. Shows countdown before killing.
  */
 async function quickKillTopAbuser(processes) {
-  const redProcesses = processes.filter(p => parseFloat(p.cpu) > CPU_RED_THRESHOLD);
+  const redProcesses = processes.filter(p => !p.isGroupHeader && parseFloat(p.cpu) > CPU_RED_THRESHOLD);
 
   if (redProcesses.length === 0) {
     console.log(chalk.green('\n  No processes above the red threshold. Nothing to kill.\n'));
@@ -316,27 +289,100 @@ async function quickKillTopAbuser(processes) {
     return;
   }
 
-  const top = redProcesses[0];
-  console.log(chalk.red.bold(`\n  Top abuser: PID ${top.pid} — ${top.command} (CPU: ${top.cpu}%, Type: ${top.processType || 'N/A'})`));
-  console.log(chalk.red(`  Full: ${top.fullCommand.substring(0, 100)}`));
-
-  const result = killProcess(top.pid, 'SIGKILL');
-  if (result.success) {
-    const sudoNote = result.usedSudo ? ' (with sudo)' : '';
-    console.log(chalk.green.bold(`\n  Killed PID ${top.pid}${sudoNote}\n`));
-  } else {
-    console.log(chalk.red(`\n  Failed to kill PID ${top.pid}: ${result.error || 'unknown error'}\n`));
+  // Find the first SAFE process to kill
+  let target = null;
+  for (const proc of redProcesses) {
+    const classification = classifyProcess(proc);
+    if (classification.safety === 'safe') {
+      target = proc;
+      break;
+    } else {
+      console.log(chalk.yellow(`  Skipping PID ${proc.pid} (${proc.command}) -- ${classification.reason}`));
+    }
   }
 
-  await new Promise(resolve => setTimeout(resolve, 2000));
+  if (!target) {
+    console.log(chalk.yellow('\n  No safe-to-kill process found among red processes.'));
+    console.log(chalk.gray('  Use manual kill (SIGTERM/SIGKILL) with caution.\n'));
+    await new Promise(resolve => setTimeout(resolve, 2000));
+    return;
+  }
+
+  console.log(chalk.red.bold(`\n  Target: PID ${target.pid} -- ${target.command} (CPU: ${target.cpu}%, Type: ${target.processType || 'N/A'})`));
+  console.log(chalk.red(`  Full: ${target.fullCommand.substring(0, 100)}`));
+  console.log(chalk.yellow('\n  Killing in... (Ctrl+C to abort)'));
+
+  await sleepWithCountdown(3);
+
+  const result = killProcess(target.pid, 'SIGKILL');
+  if (result.success) {
+    const sudoNote = result.usedSudo ? ' (with sudo)' : '';
+    console.log(chalk.green.bold(`\n  Killed PID ${target.pid}${sudoNote}\n`));
+  } else {
+    console.log(chalk.red(`\n  Failed to kill PID ${target.pid}: ${result.error || 'unknown error'}\n`));
+  }
+
+  await new Promise(resolve => setTimeout(resolve, 1500));
 }
 
 /**
- * Main interactive loop
+ * Auto-refresh mode: refreshes display every N seconds.
+ * Exits when any key is pressed.
+ */
+async function autoRefreshLoop(sortBy, grouped) {
+  const REFRESH_INTERVAL = 3000;
+
+  console.log(chalk.cyan('\n  Auto-refresh mode started. Press any key to stop.\n'));
+
+  return new Promise(resolve => {
+    let stopped = false;
+
+    const refresh = () => {
+      if (stopped) return;
+
+      const processes = getTopProcesses(sortBy, 20);
+      if (processes.length === 0) return;
+
+      // Record CPU history
+      for (const proc of processes) {
+        cpuHistory.record(proc.pid, parseFloat(proc.cpu));
+      }
+      cpuHistory.cleanup(processes.map(p => p.pid));
+
+      const networkPids = getNetworkPids();
+      const displayList = grouped ? groupProcesses(processes) : processes;
+
+      displayProcessTable(displayList, sortBy, grouped, networkPids);
+      console.log(chalk.cyan.bold('  AUTO-REFRESH ON (3s)') + chalk.gray(' -- press any key to return to menu'));
+
+      if (!stopped) {
+        setTimeout(refresh, REFRESH_INTERVAL);
+      }
+    };
+
+    // Set up keypress listener
+    if (process.stdin.isTTY) {
+      process.stdin.setRawMode(true);
+      process.stdin.resume();
+      process.stdin.once('data', () => {
+        stopped = true;
+        process.stdin.setRawMode(false);
+        process.stdin.pause();
+        resolve();
+      });
+    }
+
+    refresh();
+  });
+}
+
+/**
+ * Main interactive loop.
  */
 async function main() {
   let sortBy = 'cpu';
   let running = true;
+  let grouped = false;
 
   while (running) {
     const processes = getTopProcesses(sortBy, 20);
@@ -346,21 +392,44 @@ async function main() {
       process.exit(1);
     }
 
-    displayProcessTable(processes, sortBy);
+    // Record CPU history for sparklines
+    for (const proc of processes) {
+      cpuHistory.record(proc.pid, parseFloat(proc.cpu));
+    }
+    cpuHistory.cleanup(processes.map(p => p.pid));
+
+    // Get network PIDs
+    const networkPids = getNetworkPids();
+
+    // Apply grouping if enabled
+    const displayList = grouped ? groupProcesses(processes) : processes;
+
+    displayProcessTable(displayList, sortBy, grouped, networkPids);
 
     const redCount = processes.filter(p => parseFloat(p.cpu) > CPU_RED_THRESHOLD).length;
+    const safeRedCount = processes.filter(p => parseFloat(p.cpu) > CPU_RED_THRESHOLD && isQuickKillable(p)).length;
 
     const choices = [
-      { name: chalk.red.bold(`  Quick kill top abuser (SIGKILL)`) + (redCount > 0 ? chalk.red(` [${redCount} red]`) : chalk.gray(' [none]')), value: 'quick_kill' },
+      {
+        name: chalk.red.bold(`  Quick kill top abuser (SIGKILL)`) +
+          (safeRedCount > 0
+            ? chalk.green(` [${safeRedCount} safe / ${redCount} red]`)
+            : redCount > 0
+              ? chalk.yellow(` [${redCount} red, 0 safe]`)
+              : chalk.gray(' [none]')),
+        value: 'quick_kill',
+      },
       new inquirer.Separator(),
       { name: '  Refresh', value: 'refresh' },
       { name: '  Sort by CPU', value: 'sort_cpu' },
       { name: '  Sort by Memory', value: 'sort_mem' },
+      { name: `  Toggle grouping ${grouped ? chalk.green('[ON]') : chalk.gray('[OFF]')}`, value: 'toggle_group' },
+      { name: '  Auto-refresh (3s)', value: 'auto_refresh' },
       { name: '  Details on red processes', value: 'details' },
       new inquirer.Separator(),
       { name: '  Kill a process (SIGTERM)', value: 'kill_term' },
       { name: '  Force kill a process (SIGKILL)', value: 'kill_force' },
-      { name: '  Exit', value: 'exit' }
+      { name: '  Exit', value: 'exit' },
     ];
 
     const { action } = await inquirer.prompt([
@@ -369,8 +438,8 @@ async function main() {
         name: 'action',
         message: 'Action:',
         choices,
-        default: redCount > 0 ? 'quick_kill' : 'refresh',
-      }
+        default: safeRedCount > 0 ? 'quick_kill' : 'refresh',
+      },
     ]);
 
     switch (action) {
@@ -389,8 +458,16 @@ async function main() {
         sortBy = 'mem';
         break;
 
+      case 'toggle_group':
+        grouped = !grouped;
+        break;
+
+      case 'auto_refresh':
+        await autoRefreshLoop(sortBy, grouped);
+        break;
+
       case 'details':
-        displayRedProcessDetails(processes);
+        displayRedProcessDetails(processes, networkPids);
         await inquirer.prompt([{ type: 'input', name: 'ok', message: 'Press Enter to continue...' }]);
         break;
 
@@ -404,28 +481,72 @@ async function main() {
             message: `Select processes to kill (${signal}):`,
             choices: processes.map(proc => {
               const cpuVal = parseFloat(proc.cpu);
-              const label = cpuVal > CPU_RED_THRESHOLD ? chalk.red : cpuVal > CPU_YELLOW_THRESHOLD ? chalk.yellow : chalk.white;
+              const classification = classifyProcess(proc);
+              const isProtected = classification.safety === 'protected';
+              const isSafe = classification.safety === 'safe';
+              const isRed = cpuVal > CPU_RED_THRESHOLD;
+
+              let label;
+              if (isProtected) {
+                label = chalk.blue(`${proc.pid.padEnd(8)} CPU: ${proc.cpu}%  ${proc.command} [PROTECTED - ${classification.reason}]`);
+              } else if (classification.safety === 'warn') {
+                label = chalk.yellow(`${proc.pid.padEnd(8)} CPU: ${proc.cpu}%  ${proc.command} [WARN] ${proc.processType ? `[${proc.processType}]` : ''}`);
+              } else if (isSafe) {
+                const c = isRed ? chalk.red : chalk.green;
+                label = c(`${proc.pid.padEnd(8)} CPU: ${proc.cpu}%  ${proc.command} [SAFE] ${proc.processType ? `[${proc.processType}]` : ''}`);
+              } else {
+                const c = isRed ? chalk.yellow : chalk.white;
+                label = c(`${proc.pid.padEnd(8)} CPU: ${proc.cpu}%  ${proc.command} ${proc.processType ? `[${proc.processType}]` : ''}`);
+              }
+
               return {
-                name: label(`${proc.pid.padEnd(8)} CPU: ${proc.cpu}%  MEM: ${proc.mem}%  ${proc.command} ${proc.processType ? `[${proc.processType}]` : ''}`),
+                name: label,
                 value: proc.pid,
-                checked: cpuVal > CPU_RED_THRESHOLD,
+                checked: isSafe && isRed,
+                disabled: isProtected ? chalk.blue('protected') : false,
               };
             }),
             pageSize: 15,
-          }
+          },
         ]);
 
         if (selectedProcesses.length > 0) {
-          const { confirm } = await inquirer.prompt([
-            {
-              type: 'confirm',
-              name: 'confirm',
-              message: chalk.red(`Kill ${selectedProcesses.length} process(es) with ${signal}?`),
-              default: false,
-            }
-          ]);
+          // Check if any selected processes are in the WARN category
+          const warnSelected = selectedProcesses.filter(pid => {
+            const proc = processes.find(p => p.pid === pid);
+            return proc && classifyProcess(proc).safety === 'warn';
+          });
 
-          if (confirm) {
+          let shouldProceed = true;
+
+          if (warnSelected.length > 0) {
+            const warnNames = warnSelected.map(pid => {
+              const proc = processes.find(p => p.pid === pid);
+              return `${proc.command} (PID ${pid})`;
+            }).join(', ');
+
+            const { confirm } = await inquirer.prompt([
+              {
+                type: 'confirm',
+                name: 'confirm',
+                message: chalk.yellow(`WARNING: ${warnNames} may cause data loss. Continue with ${signal}?`),
+                default: false,
+              },
+            ]);
+            shouldProceed = confirm;
+          } else {
+            const { confirm } = await inquirer.prompt([
+              {
+                type: 'confirm',
+                name: 'confirm',
+                message: chalk.red(`Kill ${selectedProcesses.length} process(es) with ${signal}?`),
+                default: false,
+              },
+            ]);
+            shouldProceed = confirm;
+          }
+
+          if (shouldProceed) {
             let success = 0;
             let failed = 0;
             let sudoUsed = 0;
