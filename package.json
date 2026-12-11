@@ -3,12 +3,23 @@
   "version": "1.0.0",
   "description": "Interactive process monitor to find and kill resource-intensive processes",
   "main": "index.js",
+  "bin": {
+    "htop-abusers": "index.js"
+  },
   "type": "module",
+  "engines": {
+    "node": ">=20.6"
+  },
   "scripts": {
     "start": "node index.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
-  "keywords": ["process", "monitor", "htop", "resource"],
+  "keywords": [
+    "process",
+    "monitor",
+    "htop",
+    "resource"
+  ],
   "author": "",
   "license": "ISC",
   "packageManager": "pnpm@10.12.1",

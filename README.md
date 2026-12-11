@@ -32,6 +32,21 @@ node index.js
 ./index.js
 ```
 
+### Run from anywhere
+
+The project no longer depends on where it lives or which directory you run it from.
+All paths are resolved relative to the script itself, and if dependencies are missing
+(e.g. after moving/cloning the folder) they are installed automatically on first run.
+
+```bash
+# from any directory
+node /path/to/htop_top_abusers/index.js
+
+# or install a global `htop-abusers` command (symlinked to this folder)
+cd /path/to/htop_top_abusers && pnpm link --global   # or: npm link
+htop-abusers
+```
+
 ## Menu Options
 
 - **🔄 Refresh** - Reload process list with current data
